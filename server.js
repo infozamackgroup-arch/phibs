@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS staff (id INTEGER PRIMARY KEY AUTOINCREMENT, username
 CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT, booking_id INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT DEFAULT 'Transfer', note TEXT DEFAULT '', by_name TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS pay_bk ON payments(booking_id);
 CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, apartment TEXT DEFAULT '', rating INTEGER NOT NULL, comment TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', verified INTEGER DEFAULT 0, source TEXT DEFAULT 'guest', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS refunds (id INTEGER PRIMARY KEY AUTOINCREMENT, booking_id INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT DEFAULT '', by_name TEXT DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, category TEXT DEFAULT '', description TEXT DEFAULT '', amount INTEGER NOT NULL, by_name TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT (datetime('now')), action TEXT, detail TEXT);
 `);
 try { db.exec('ALTER TABLE apartments ADD COLUMN units INTEGER DEFAULT 1'); } catch {}
@@ -467,7 +469,7 @@ route('GET', /^\/api\/admin\/backup$/, 'admin', ({ res }) => {
 /* ---------- payments and receipts ---------- */
 const payInfo = (id, w) => { const b = get('SELECT * FROM bookings WHERE id=?', id); if (!b) throw new HttpError(404, 'Not found');
   const payments = all('SELECT * FROM payments WHERE booking_id=? ORDER BY id', id), sum = payments.reduce((t, p) => t + p.amount, 0);
-  return { booking: w ? priv(w, b) : b, payments, carried: Math.max(0, b.paid - sum), site: getSite() }; };
+  return { booking: w ? priv(w, b) : b, payments, refunds: all('SELECT * FROM refunds WHERE booking_id=? ORDER BY id', id), carried: Math.max(0, b.paid - sum), site: getSite() }; };
 route('GET', /^\/api\/admin\/bookings\/(\d+)\/payments$/, true, ({ res, m, w }) => J(res, 200, payInfo(Number(m[1]), w)));
 route('POST', /^\/api\/admin\/bookings\/(\d+)\/payments$/, true, ({ res, body, m, w }) => {
   const id = Number(m[1]), b = get('SELECT * FROM bookings WHERE id=?', id); if (!b) throw new HttpError(404, 'Not found');
@@ -481,6 +483,26 @@ route('POST', /^\/api\/admin\/payments\/(\d+)\/delete$/, 'admin', ({ res, m }) =
   const p = get('SELECT * FROM payments WHERE id=?', Number(m[1])); if (!p) throw new HttpError(404, 'Not found');
   run('DELETE FROM payments WHERE id=?', p.id); run('UPDATE bookings SET paid=MAX(0,paid-?) WHERE id=?', p.amount, p.booking_id); audit('payment.delete', p.booking_id + ' ' + p.amount); J(res, 200, payInfo(p.booking_id, { role: 'admin' }));
 });
+
+/* ---------- caution refunds and expenses (admin only) ---------- */
+const stamp = (d) => (isDate(d) ? d : lagosToday()) + ' ' + nowLagos().slice(11);
+route('POST', /^\/api\/admin\/bookings\/(\d+)\/refunds$/, 'admin', ({ res, body, m, w }) => {
+  const id = Number(m[1]), b = get('SELECT * FROM bookings WHERE id=?', id); if (!b) throw new HttpError(404, 'Not found');
+  const amount = int(body.amount); if (amount <= 0 || amount > 2e9) throw new HttpError(400, 'Enter the amount refunded.');
+  const done = get('SELECT COALESCE(SUM(amount),0) s FROM refunds WHERE booking_id=?', id).s;
+  if (done + amount > b.caution) throw new HttpError(400, 'The caution fee on this booking is only ' + b.caution + '. Already refunded: ' + done + '.');
+  run('INSERT INTO refunds(booking_id,amount,note,by_name,created_at) VALUES(?,?,?,?,?)', id, amount, str(body.note, 200), w.name, stamp(body.date)); audit('refund.add', b.ref + ' ' + amount);
+  J(res, 200, payInfo(id, w));
+});
+route('POST', /^\/api\/admin\/refunds\/(\d+)\/delete$/, 'admin', ({ res, m, w }) => {
+  const r = get('SELECT * FROM refunds WHERE id=?', Number(m[1])); if (!r) throw new HttpError(404, 'Not found');
+  run('DELETE FROM refunds WHERE id=?', r.id); audit('refund.delete', r.booking_id + ' ' + r.amount); J(res, 200, payInfo(r.booking_id, w));
+});
+route('POST', /^\/api\/admin\/expenses$/, 'admin', ({ res, body, w }) => {
+  const amount = int(body.amount), desc = str(body.description, 200); if (amount <= 0 || amount > 2e9) throw new HttpError(400, 'Enter the amount spent.'); if (!desc) throw new HttpError(400, 'Say what the money was spent on.');
+  run('INSERT INTO expenses(day,category,description,amount,by_name,created_at) VALUES(?,?,?,?,?,?)', isDate(str(body.date, 10)) ? body.date : lagosToday(), str(body.category, 40), desc, amount, w.name, nowLagos()); audit('expense.add', desc + ' ' + amount); J(res, 200, { ok: true });
+});
+route('POST', /^\/api\/admin\/expenses\/(\d+)\/delete$/, 'admin', ({ res, m }) => { run('DELETE FROM expenses WHERE id=?', Number(m[1])); audit('expense.delete', m[1]); J(res, 200, { ok: true }); });
 
 /* ---------- payment summary (admin only) ---------- */
 const payEvents = () => {
@@ -496,10 +518,14 @@ route('GET', /^\/api\/admin\/payments\/summary$/, 'admin', ({ res, url }) => {
   else if (view === 'weekly') { const dow = (new Date(d + 'T00:00:00Z').getUTCDay() + 6) % 7; from = addDays(d, -dow); to = addDays(from, 6); prev = addDays(from, -7); next = addDays(from, 7); }
   else { from = iso(new Date(Date.UTC(Y, M - 1, 1))); to = iso(new Date(Date.UTC(Y, M, 0))); prev = iso(new Date(Date.UTC(Y, M - 2, 1))); next = iso(new Date(Date.UTC(Y, M, 1))); }
   const rows = payEvents().filter(e => e.day >= from && e.day <= to).sort((a, b) => a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0);
-  const byMethod = {}, byDay = {}; let total = 0;
-  for (const e of rows) { total += e.amount; byMethod[e.method] = (byMethod[e.method] || 0) + e.amount; (byDay[e.day] = byDay[e.day] || { total: 0, count: 0 }); byDay[e.day].total += e.amount; byDay[e.day].count++; }
-  const days = []; for (let x = from; x <= to; x = addDays(x, 1)) days.push({ date: x, total: (byDay[x] || { total: 0 }).total, count: (byDay[x] || { count: 0 }).count });
-  J(res, 200, { view, from, to, prev, next, total, count: rows.length, byMethod, days, payments: rows.slice(0, 500) });
+  const byMethod = {}, byDay = {}, dd = (x) => (byDay[x] = byDay[x] || { total: 0, count: 0, refunds: 0, expenses: 0 }); let total = 0;
+  for (const e of rows) { total += e.amount; byMethod[e.method] = (byMethod[e.method] || 0) + e.amount; dd(e.day).total += e.amount; dd(e.day).count++; }
+  const refunds = all('SELECT r.id,r.amount,r.note,r.by_name,r.created_at,b.ref,b.name,b.room FROM refunds r JOIN bookings b ON b.id=r.booking_id').map(r => ({ ...r, day: String(r.created_at).slice(0, 10) })).filter(r => r.day >= from && r.day <= to).sort((a, b) => a.created_at < b.created_at ? 1 : -1);
+  const expenses = all('SELECT * FROM expenses WHERE day>=? AND day<=? ORDER BY day DESC,id DESC', from, to);
+  const refundTotal = refunds.reduce((t, r) => t + r.amount, 0), expenseTotal = expenses.reduce((t, e) => t + e.amount, 0), byCat = {};
+  for (const r of refunds) dd(r.day).refunds += r.amount; for (const e of expenses) { dd(e.day).expenses += e.amount; const c = e.category || 'Other'; byCat[c] = (byCat[c] || 0) + e.amount; }
+  const days = []; for (let x = from; x <= to; x = addDays(x, 1)) { const o = byDay[x] || { total: 0, count: 0, refunds: 0, expenses: 0 }; days.push({ date: x, total: o.total, count: o.count, refunds: o.refunds, expenses: o.expenses, net: o.total - o.refunds - o.expenses }); }
+  J(res, 200, { view, from, to, prev, next, total, count: rows.length, byMethod, days, payments: rows.slice(0, 500), refunds, expenses, refundTotal, expenseTotal, net: total - refundTotal - expenseTotal, byCat });
 });
 
 /* ---------- staff accounts (admin only) ---------- */
