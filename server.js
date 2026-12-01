@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
 `);
 try { db.exec('ALTER TABLE apartments ADD COLUMN units INTEGER DEFAULT 1'); } catch {}
 try { db.exec('ALTER TABLE apartments ADD COLUMN caution INTEGER'); } catch {}
+try { db.exec("ALTER TABLE refunds ADD COLUMN by_user TEXT DEFAULT ''"); } catch {}
 try { db.exec("ALTER TABLE payments ADD COLUMN by_user TEXT DEFAULT ''"); } catch {}
 const run = (sql, ...a) => db.prepare(sql).run(...a);
 const get = (sql, ...a) => db.prepare(sql).get(...a);
@@ -491,7 +492,7 @@ route('POST', /^\/api\/admin\/bookings\/(\d+)\/refunds$/, 'admin', ({ res, body,
   const amount = int(body.amount); if (amount <= 0 || amount > 2e9) throw new HttpError(400, 'Enter the amount refunded.');
   const done = get('SELECT COALESCE(SUM(amount),0) s FROM refunds WHERE booking_id=?', id).s;
   if (done + amount > b.caution) throw new HttpError(400, 'The caution fee on this booking is only ' + b.caution + '. Already refunded: ' + done + '.');
-  run('INSERT INTO refunds(booking_id,amount,note,by_name,created_at) VALUES(?,?,?,?,?)', id, amount, str(body.note, 200), w.name, stamp(body.date)); audit('refund.add', b.ref + ' ' + amount);
+  run('INSERT INTO refunds(booking_id,amount,note,by_name,by_user,created_at) VALUES(?,?,?,?,?,?)', id, amount, str(body.note, 200), w.name, w.username || 'admin', stamp(body.date)); audit('refund.add', b.ref + ' ' + amount);
   J(res, 200, payInfo(id, w));
 });
 route('POST', /^\/api\/admin\/refunds\/(\d+)\/delete$/, 'admin', ({ res, m, w }) => {
